@@ -36,10 +36,19 @@ OBJS := $(patsubst $(SRC_DIR)/%,$(BUILD_DIR)/%,$(SRCS:.c=.o))
 INCLUDE := $(HARDWARE_INCLUDE)
 INCLUDE += -I$(MODULE_ROOT)
 
-.PHONY: all clean
+.PHONY: all clean test_host
 
 all: $(OBJS)
 	@echo "Build hardware/soc_platform completed!"
+
+# Host unit test for the IPU open retry boundary (ipu_open_retry.c is free of
+# vendor headers, so this runs with plain gcc anywhere).
+test_host:
+	@mkdir -p $(BUILD_DIR)/tests
+	gcc -std=gnu11 -O1 -g -Wall -Wextra -I$(MODULE_ROOT) \
+	    tests/host/test_ipu_open_retry.c ipu_open_retry.c \
+	    -o $(BUILD_DIR)/tests/test_ipu_open_retry
+	$(BUILD_DIR)/tests/test_ipu_open_retry
 
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)

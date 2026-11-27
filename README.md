@@ -1,5 +1,3 @@
-<p align="right"><a href="README.en.md">English</a> | <b>中文</b></p>
-
 # Celestia · hardware
 
 Celestia 硬件抽象层（HAL），封装 Anyka SoC 平台的外设与多媒体能力，向上为 [`framework`](https://github.com/OpenCelestia/framework) 提供统一接口。

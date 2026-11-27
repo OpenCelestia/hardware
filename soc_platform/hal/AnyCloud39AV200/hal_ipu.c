@@ -17,6 +17,7 @@
 
 #include "ak_common.h"
 #include "ak_ipu.h"
+#include "ak_log.h"
 #include "log.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -147,6 +148,9 @@ int hal_ipu_open(void)
         ipu_attr.au32QueSize[1] = HAL_IPU_QUEUE_SIZE;
         ipu_attr.u32RespSize = HAL_IPU_RESP_SIZE;
 
+        /* Vendor libmpi_ipu prints "[AK_MPI_IPU_Init:405] 405" at NORMAL; mute IPU noise. */
+        (void)AK_BASE_PrintSetLevel(MODULE_ID_IPU, LOG_LEVEL_ERROR);
+
         for (attempt = 0; attempt < max_attempts; attempt++) {
             if (AK_MPI_IPU_Open(&ipu_attr) == AK_SUCCESS) {
                 s_ipu_initialized = true;
@@ -272,16 +276,21 @@ int hal_ipu_get_default_queue(const char *module_name, int *queue_id_out)
         return -1;
     }
     
-    // Default allocation: GPU -> queue 0, Camera -> queue 1
+    /* Preferred slots for the two long-lived consumers; any other owner is
+     * served by plain first-free allocation (no per-application slots here:
+     * the public ipu.h API is owner-agnostic and a new consumer must not
+     * need a HAL edit). */
     int preferred_queue = -1;
     if (strcmp(module_name, "gpu") == 0) {
         preferred_queue = 0;
     } else if (strcmp(module_name, "camera") == 0) {
         preferred_queue = 1;
     } else {
-        return -1; // Unknown module
+        log_info("hal_ipu_get_default_queue: owner=%s -> first free queue",
+                 module_name);
+        return hal_ipu_alloc_queue(queue_id_out);
     }
-    
+
     // Try to allocate preferred queue first
     pthread_mutex_lock(&s_queue_mutex);
     if (!s_queue_allocated[preferred_queue]) {
@@ -548,7 +557,7 @@ int hal_ipu_scale_crop_with_format(int queue_id,
                  in_rect->s32X, in_rect->s32Y, in_rect->u32W, in_rect->u32H);
     }
     
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_warn("hal_ipu_scale_crop_with_format: end_queue failed (queue_id=%d, copy_resize=%d)", queue_id, ret);
         (void)hal_ipu_wait_done(queue_id, 1000);
         return -1;
@@ -619,7 +628,7 @@ int hal_ipu_rotate_with_format(int queue_id,
                  ret, queue_id, rotation_degrees, iw, ih, ow, oh, in_format, out_format);
     }
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_warn("hal_ipu_rotate_with_format: end_queue failed (queue_id=%d)", queue_id);
         (void)hal_ipu_wait_done(queue_id, 1000);
         return -1;

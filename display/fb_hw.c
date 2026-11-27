@@ -96,7 +96,10 @@ static int fb_wait_available(fb_info_t *fb)
         int ioctl_ret = ioctl(fb->fd, FBIOGET_CUS_LCDBUSY, &lcdc_is_busy);
         if ((ioctl_ret == 0) && (lcdc_is_busy == 0UL))
             return 0;
-        if (wait_ms >= (unsigned long long)FB_LCDC_BUSY_TIMEOUT_MS) {
+        unsigned long long budget_ms = fb->flush_budget_ms
+                                           ? fb->flush_budget_ms
+                                           : (unsigned long long)FB_LCDC_BUSY_TIMEOUT_MS;
+        if (wait_ms >= budget_ms) {
             s_timeout_count++;
             /* First 10 + every 50th. */
             if (s_timeout_count <= 10ull || (s_timeout_count % 50ull) == 0ull)
@@ -412,6 +415,92 @@ static int hw_fb_flush(struct display_device *device)
 }
 
 /**
+ * @brief Flush with a caller-provided LCDC-busy wait budget.
+ * @param device     Device object.
+ * @param timeout_ms Maximum wait for the LCDC in milliseconds.
+ * @return 0 on success, negative error code on failure (budget timeout means
+ *         "skip this flip"; the caller rewrites the offline page next frame).
+ */
+static int hw_fb_flush_budget(struct display_device *device, uint32_t timeout_ms)
+{
+    if (NULL == device) {
+        log_error("parameter error");
+        return HARDWARE_DISPLAY_ERROR_INVALID_PARAM;
+    }
+
+    fb_info_t *fb = (fb_info_t *)(device->priv);
+    if (!fb) {
+        log_error("device not initialized");
+        return HARDWARE_DISPLAY_ERROR_NOT_INIT;
+    }
+
+    fb->flush_budget_ms = timeout_ms;
+    int ret = hw_fb_flush(device);
+    fb->flush_budget_ms = 0;
+    return ret;
+}
+
+/**
+ * @brief Pin the LCD scan source to a buffer page.
+ * @param device Device object.
+ * @param page   Page index to scan from.
+ * @param force  Force activation (panel wake-up).
+ * @return 0 on success, negative error code on failure.
+ *
+ * Used by fullscreen-takeover sessions (e.g. the emulator) to park the scan
+ * source on a known page at session start and hand the screen back to the
+ * desktop at session end. The local render index is re-targeted to the other
+ * page so the next flush presents the page just written.
+ */
+static int hw_fb_set_scan_page(struct display_device *device, uint32_t page,
+                               bool force)
+{
+    if (NULL == device) {
+        log_error("parameter error");
+        return HARDWARE_DISPLAY_ERROR_INVALID_PARAM;
+    }
+
+    fb_info_t *fb = (fb_info_t *)(device->priv);
+    if (!fb) {
+        log_error("device not initialized");
+        return HARDWARE_DISPLAY_ERROR_NOT_INIT;
+    }
+
+    if (page >= FB_NUMBER(fb)) {
+        log_error("scan page %u out of range (total %u)", page, FB_NUMBER(fb));
+        return HARDWARE_DISPLAY_ERROR_INVALID_PARAM;
+    }
+
+    struct fb_var_screeninfo *vinfo = &(fb->vinfo);
+
+    if (fb_wait_available(fb) != 0) {
+        return HARDWARE_DISPLAY_ERROR_FLUSH_FAILED;
+    }
+
+    vinfo->reserved[0] = page;
+    vinfo->activate = force ? (FB_ACTIVATE_NOW | FB_ACTIVATE_FORCE)
+                            : FB_ACTIVATE_NOW;
+
+    if (ioctl(fb->fd, FBIOPUT_VSCREENINFO, vinfo) < 0) {
+        log_error("set scan page %u failed", page);
+        return HARDWARE_DISPLAY_ERROR_FLUSH_FAILED;
+    }
+
+    /* Daily flips must not force panel wake-up again. */
+    vinfo->activate = FB_ACTIVATE_NOW;
+
+    /* Render into the page that is NOT scanned after this switch. */
+    if (FB_NUMBER(fb) > 1) {
+        OFFLINE_INDEX(fb) = (page == 0) ? 1 : 0;
+    }
+
+    log_debug("set_scan_page: page=%u force=%d, render idx=%d",
+              page, force, OFFLINE_INDEX(fb));
+
+    return HARDWARE_DISPLAY_OK;
+}
+
+/**
  * @brief Close framebuffer device.
  * @param device  Device object.
  * @return 0 on success, negative error code on failure.
@@ -559,6 +648,8 @@ static int hw_fb_open(const hw_module_t *module,
     dev->get_pixel_format = hw_fb_get_pixel_format;
     dev->get_bpp = hw_fb_get_bpp;
     dev->flush = hw_fb_flush;
+    dev->flush_budget = hw_fb_flush_budget;
+    dev->set_scan_page = hw_fb_set_scan_page;
 
     dev->priv = (void *)fb;
 

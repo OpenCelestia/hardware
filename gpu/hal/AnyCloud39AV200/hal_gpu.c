@@ -39,6 +39,10 @@
 
 static int s_init_done = 0;
 static int s_gpu_ipu_queue_id = -1;
+/* After repeated WaitForDone timeouts, skip IPU so LVGL is not stuck 1s/op
+ * (Settings click appears dead). Userspace can still soft-blit via CPU. */
+static int s_ipu_fail_streak;
+static int s_ipu_circuit_open;
 
 /* Helper function to get GPU queue ID */
 static inline int get_gpu_queue_id(void)
@@ -46,12 +50,33 @@ static inline int get_gpu_queue_id(void)
     return (s_gpu_ipu_queue_id >= 0) ? s_gpu_ipu_queue_id : IPU_QUEUE_INDEX;
 }
 
+static int gpu_ipu_available(void)
+{
+    return !s_ipu_circuit_open;
+}
+
 static int gpu_wait_done(const char *op, int queue_id, int line)
 {
-    int ret = hal_ipu_wait_done(queue_id, 1000);
+    /* First failures: short timeout to fail fast; reopen circuit after success. */
+    int timeout_ms = (s_ipu_fail_streak > 0) ? 50 : 200;
+    int ret = hal_ipu_wait_done(queue_id, timeout_ms);
     if (AK_SUCCESS != ret) {
-        log_error("fun=%s line=%d, hal_ipu_wait_done failed queue_id=%d ret=%d",
-                  op, line, queue_id, ret);
+        s_ipu_fail_streak++;
+        if (s_ipu_fail_streak == 1 || (s_ipu_fail_streak % 20) == 0) {
+            log_error("fun=%s line=%d, hal_ipu_wait_done failed queue_id=%d ret=%d streak=%d",
+                      op, line, queue_id, ret, s_ipu_fail_streak);
+        }
+        if (s_ipu_fail_streak >= 3 && !s_ipu_circuit_open) {
+            s_ipu_circuit_open = 1;
+            log_error("IPU circuit open after %d WaitForDone failures — CPU blit fallback",
+                      s_ipu_fail_streak);
+        }
+    } else {
+        s_ipu_fail_streak = 0;
+        if (s_ipu_circuit_open) {
+            s_ipu_circuit_open = 0;
+            log_info("IPU circuit closed (WaitForDone ok again)");
+        }
     }
     return ret;
 }
@@ -310,7 +335,10 @@ int hal_gpu_image_copy(struct gpu_device *device,
     TargetLayer.u8AlphaValue = 0xFF;
 
     int queue_id = (s_gpu_ipu_queue_id >= 0) ? s_gpu_ipu_queue_id : IPU_QUEUE_INDEX;
-    
+
+    if (!gpu_ipu_available())
+        return AK_FAILED;
+
     if (hal_ipu_start_queue(queue_id) != 0) {
         log_error("fun=%s line=%d, hal_ipu_start_queue failed", __FUNCTION__, __LINE__);
         return AK_FAILED;
@@ -321,7 +349,8 @@ int hal_gpu_image_copy(struct gpu_device *device,
         ret = AK_FAILED;
     }
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    /* bBlock=FALSE: WaitForDone owns completion (avoids empty select timeouts). */
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_error("fun=%s line=%d, hal_ipu_end_queue failed", __FUNCTION__, __LINE__);
         ret = AK_FAILED;
     }
@@ -418,7 +447,8 @@ int hal_gpu_image_scale(struct gpu_device *device,
         }
     }
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    /* bBlock=FALSE: WaitForDone owns completion (avoids empty select timeouts). */
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_error("fun=%s line=%d, hal_ipu_end_queue failed", __FUNCTION__, __LINE__);
         ret = AK_FAILED;
     }
@@ -535,7 +565,8 @@ int hal_gpu_image_transform(struct gpu_device *device,
         }
     }
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    /* bBlock=FALSE: WaitForDone owns completion (avoids empty select timeouts). */
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_error("fun=%s line=%d, hal_ipu_end_queue failed", __FUNCTION__, __LINE__);
         ret = AK_FAILED;
     }
@@ -661,7 +692,8 @@ int hal_gpu_image_blend(struct gpu_device *device,
                          &BackGroundLayer, &BackGroundRect, &BlendOpt);
     }
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    /* bBlock=FALSE: WaitForDone owns completion (avoids empty select timeouts). */
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_error("fun=%s line=%d, hal_ipu_end_queue failed", __FUNCTION__, __LINE__);
         ret = AK_FAILED;
     }
@@ -714,7 +746,8 @@ int hal_gpu_image_blend_colorkey(struct gpu_device *device,
     AK_MPI_IPU_Blend(queue_id, NULL, NULL, &SrcLayer, &SrcRect,
                      &TargetLayer, &TargetRect, &BlendOpt);
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    /* bBlock=FALSE: WaitForDone owns completion (avoids empty select timeouts). */
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_error("fun=%s line=%d, hal_ipu_end_queue failed", __FUNCTION__, __LINE__);
         ret = AK_FAILED;
     }
@@ -742,6 +775,8 @@ int hal_gpu_image_fill(struct gpu_device *device,
     ipu_layer_set(pOutputImage, &TargetLayer, &TargetRect);
 
     int queue_id = get_gpu_queue_id();
+    if (!gpu_ipu_available())
+        return AK_FAILED;
     if (hal_ipu_start_queue(queue_id) != 0) {
         log_error("fun=%s line=%d, hal_ipu_start_queue failed", __FUNCTION__, __LINE__);
         return AK_FAILED;
@@ -752,7 +787,8 @@ int hal_gpu_image_fill(struct gpu_device *device,
         ret = AK_FAILED;
     }
 
-    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_TRUE) != 0) {
+    /* bBlock=FALSE: WaitForDone owns completion (avoids empty select timeouts). */
+    if (hal_ipu_end_queue(queue_id, AK_TRUE, AK_FALSE) != 0) {
         log_error("fun=%s line=%d, hal_ipu_end_queue failed", __FUNCTION__, __LINE__);
         ret = AK_FAILED;
     }

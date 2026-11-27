@@ -11,6 +11,7 @@
 #ifndef HARDWARE_DISPLAY_H
 #define HARDWARE_DISPLAY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/cdefs.h>
 
@@ -129,6 +130,35 @@ typedef struct display_device {
      * @return 0 on success, negative error code on failure
      */
     int (*flush)(struct display_device *device);
+
+    /**
+     * @brief Flush with a caller-provided LCDC-busy wait budget
+     * @details Same as flush(), but the wait for the LCD controller to go
+     *          idle is capped at @p timeout_ms instead of the module default.
+     *          A per-frame producer with a tight frame budget (e.g. a game
+     *          loop) passes a small budget so a busy LCDC skips this flip
+     *          instead of stalling the producer.
+     * @param device Device object
+     * @param timeout_ms Maximum time to wait for the LCDC in milliseconds
+     * @return 0 on success, negative error code on failure (includes budget
+     *         timeout: the caller should rewrite the offline page next frame)
+     */
+    int (*flush_budget)(struct display_device *device, uint32_t timeout_ms);
+
+    /**
+     * @brief Pin the LCD scan source to a buffer page
+     * @details Switches the page the LCD controller scans from without
+     *          touching the caller's render index bookkeeping beyond
+     *          re-targeting it to the other page (double-buffer setups).
+     *          @p force adds FB_ACTIVATE_FORCE so the panel wakes up and
+     *          applies the switch immediately (used to hand the screen back
+     *          after a fullscreen takeover session).
+     * @param device Device object
+     * @param page Page index to scan from (0-based, &lt; buffer count)
+     * @param force Force activation (panel wake-up) instead of lazy apply
+     * @return 0 on success, negative error code on failure
+     */
+    int (*set_scan_page)(struct display_device *device, uint32_t page, bool force);
 
 } display_device_t;
 

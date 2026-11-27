@@ -635,6 +635,8 @@ int hw_touch_read(struct evdev_device *device, struct evdev_event *event, struct
         FD_ZERO(&readfds);
         FD_SET(fd, &readfds);
         if (select(fd + 1, &readfds, NULL, NULL, ptv) < 0) {
+            if (errno == EINTR)
+                return HARDWARE_INPUT_ERROR_OPERATION_FAILED;
             log_error("touch select failed: %s", strerror(errno));
             return HARDWARE_INPUT_ERROR_OPERATION_FAILED;
         }

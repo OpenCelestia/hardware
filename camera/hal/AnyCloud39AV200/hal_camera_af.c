@@ -29,8 +29,13 @@
  * Kernel AF must reuse VPSS-owned isp fd inside libplat_isp_sdk.
  * Do NOT open /dev/isp-0-*-0 again — exclusive open returns EBUSY.
  */
-extern AK_S32 AK_ISP_set_af_ctrl(int dev, const void *p_af_ctrl);
-extern AK_S32 AK_ISP_get_af_status(int dev, void *p_af_status);
+/*
+ * SDK V1.04 的 isp_sdk 才导出这两个自定义内核 AF 接口；V3.00 起内核单次
+ * AF(afscan)整体退役（ak_isp_app.h 已删 af_mode/af_roi_type），库不再导出。
+ * 这里用 weak 声明，缺失时链接不报错，运行期回退到 user(VCM 爬山) 模式。
+ */
+extern AK_S32 AK_ISP_set_af_ctrl(int dev, const void *p_af_ctrl) __attribute__((weak));
+extern AK_S32 AK_ISP_get_af_status(int dev, void *p_af_status) __attribute__((weak));
 
 typedef struct {
     uint8_t width_from;
@@ -210,16 +215,23 @@ static int hal_camera_af_slot_init_locked(hal_camera_af_slot_t *slot, int device
     if (slot->run_mode == AF_RUN_MODE_KERNEL) {
         hal_isp_af_status_t st;
 
-        /* Probe via isp_sdk shared fd (opened by VPSS AK_ISP_sdk_init). */
-        memset(&st, 0, sizeof(st));
-        if (AK_ISP_get_af_status(device_id, &st) != 0) {
-            log_info("AF: kernel mode isp_sdk not ready dev=%d (will retry)", device_id);
-            return -ENOTSUP;
+        if (!AK_ISP_get_af_status) {
+            /* SDK V3.00+: 内核单次 AF 接口已移除 -> 用 user(VCM) 模式，AF 功能不丢 */
+            log_info("AF: kernel af api absent on this SDK, dev=%d fallback to user mode",
+                     device_id);
+            slot->run_mode = AF_RUN_MODE_USER;
+        } else {
+            /* Probe via isp_sdk shared fd (opened by VPSS AK_ISP_sdk_init). */
+            memset(&st, 0, sizeof(st));
+            if (AK_ISP_get_af_status(device_id, &st) != 0) {
+                log_info("AF: kernel mode isp_sdk not ready dev=%d (will retry)", device_id);
+                return -ENOTSUP;
+            }
+            slot->inited = 1;
+            slot->supported = 1;
+            log_info("AF: supported on dev=%d mode=kernel (isp_sdk)", device_id);
+            return 0;
         }
-        slot->inited = 1;
-        slot->supported = 1;
-        log_info("AF: supported on dev=%d mode=kernel (isp_sdk)", device_id);
-        return 0;
     }
 
     {
@@ -381,6 +393,9 @@ static int hal_camera_af_trigger_kernel(hal_camera_af_slot_t *slot, const camera
     hal_isp_af_ctrl_t ctrl;
     AK_S32 ret;
 
+    if (!AK_ISP_set_af_ctrl) {
+        return -ENOTSUP;
+    }
     memset(&ctrl, 0, sizeof(ctrl));
     hal_camera_af_roi_to_isp(roi, &ctrl.af_roi);
     ctrl.af_roi_type = 0;
@@ -400,6 +415,9 @@ static int hal_camera_af_get_hw_state_kernel(hal_camera_af_slot_t *slot, camera_
 
     if (!st) {
         return -EINVAL;
+    }
+    if (!AK_ISP_get_af_status) {
+        return -ENOTSUP;
     }
     memset(&kst, 0, sizeof(kst));
     ret = AK_ISP_get_af_status(slot->device_id, &kst);

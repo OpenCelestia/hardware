@@ -4,8 +4,10 @@
  *
  * This file is part of Celestia/hardware/soc_platform.
  *
- * IPU HAL API for platform abstraction.
+ * IPU HAL API for platform abstraction (HAL-INITERNAL).
  * - Provides unified IPU management for camera and GPU modules.
+ * - Framework consumers must use hardware/include/ipu.h instead; this header
+ *   exposes vendor types (ak_ipu.h) and is only included inside hardware.
  * - Only compiled when CONFIG_HW_CAMERA or CONFIG_HW_GPU is enabled.
  */
 

@@ -358,10 +358,11 @@ int hw_keyboard_open(const hw_module_t* module, const char* name, hw_device_t** 
             memset(dbg_name, 0, sizeof(dbg_name));
             read(fd, dbg_name, sizeof(dbg_name) - 1);
             close(fd);
-            log_error("find key device fail (seen event%d name=%s)", i, dbg_name);
+            /* ACTCAM often has touch only (Goodix); missing keypad is expected. */
+            log_debug("find key device fail (seen event%d name=%s)", i, dbg_name);
         }
         if (!seen)
-            log_error("find key device fail (no input event nodes; check ak_gpio_keys + TCA9555 i2c2@0x20)");
+            log_debug("find key device fail (no input event nodes; check ak_gpio_keys + TCA9555 i2c2@0x20)");
         return HARDWARE_INPUT_ERROR_NOT_FOUND;
     }
 

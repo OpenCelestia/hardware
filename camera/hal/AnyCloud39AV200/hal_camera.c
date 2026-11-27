@@ -416,18 +416,26 @@ int hal_camera_create_device(void *hal_camera, int device_id)
     stViDevAttr.stCropInfo.u32Width =  stViDevAttr.u32Width;
     stViDevAttr.stCropInfo.u32Height =  stViDevAttr.u32Height;
 
-    /* Fastsys loads camera kos after LCD; wait briefly so /dev/vicap-* exists. */
+    /* Home-first: ov8856 loads after /tmp/ipc_gui_ready; node may appear before
+     * ISP/ION is ready (CreateDev → ENOMEM). Wait for marker + retry CreateDev. */
     {
         char vicap_path[64];
         int wait_i;
+        int create_i;
+        const int create_max = 15; /* ~7.5s after node present */
 
         snprintf(vicap_path, sizeof(vicap_path), "/dev/vicap-%d-0-0", device_id);
-        for (wait_i = 0; wait_i < 50; wait_i++) {
-            if (access(vicap_path, F_OK) == 0) {
+        for (wait_i = 0; wait_i < 100; wait_i++) {
+            if (access("/tmp/camera_ready", F_OK) == 0 &&
+                access(vicap_path, F_OK) == 0) {
+                break;
+            }
+            if (access(vicap_path, F_OK) == 0 && wait_i >= 20) {
+                /* Marker missing (old script): node alone after ~2s settle. */
                 break;
             }
             if (wait_i == 0) {
-                log_info("waiting for %s ...", vicap_path);
+                log_debug("waiting for %s / camera_ready ...", vicap_path);
             }
             usleep(100 * 1000);
         }
@@ -435,13 +443,20 @@ int hal_camera_create_device(void *hal_camera, int device_id)
             log_error("%s not present (camera modules not loaded?)", vicap_path);
             return -1;
         }
-    }
 
-    ret = AK_MPI_VI_CreateDev(device_id, &stViDevAttr);
-    if(ret) {
-        log_error("Create vi device fail");
-
-        return -1;
+        ret = -1;
+        for (create_i = 0; create_i < create_max; create_i++) {
+            ret = AK_MPI_VI_CreateDev(device_id, &stViDevAttr);
+            if (ret == 0)
+                break;
+            log_debug("Create vi device retry %d/%d ret=%d",
+                      create_i + 1, create_max, ret);
+            usleep(500 * 1000);
+        }
+        if (ret) {
+            log_error("Create vi device fail");
+            return -1;
+        }
     }
     ret = AK_MPI_VI_GetSensorRes(device_id, &stViRectangle);
     if(ret) {

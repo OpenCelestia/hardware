@@ -50,6 +50,7 @@ typedef struct fb_info {
     struct fb_var_screeninfo vinfo;     /**< Variable screen information */
     void *vaddr[FB_NUM_MAX];            /**< Virtual addresses of framebuffers */
     uint64_t paddr[FB_NUM_MAX];         /**< Physical addresses of framebuffers */
+    uint32_t flush_budget_ms;           /**< LCDC-busy wait budget override (0 = default) */
 } fb_info_t;
 
 /*===========================================================================

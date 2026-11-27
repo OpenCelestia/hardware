@@ -171,14 +171,15 @@ int hal_ipu_get_default_queue(const char *module_name, int *queue_id_out)
         return -1;
     }
     
-    // Default allocation: GPU -> queue 0, Camera -> queue 1
+    /* Preferred slots for the two long-lived consumers; any other owner is
+     * served by plain first-free allocation (see AV200 hal_ipu.c). */
     int preferred_queue = -1;
     if (strcmp(module_name, "gpu") == 0) {
         preferred_queue = 0;
     } else if (strcmp(module_name, "camera") == 0) {
         preferred_queue = 1;
     } else {
-        return -1; // Unknown module
+        return hal_ipu_alloc_queue(queue_id_out);
     }
     
     // Try to allocate preferred queue first

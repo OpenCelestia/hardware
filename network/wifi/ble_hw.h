@@ -4,7 +4,6 @@
  *
  * Private BLE HAL outlet (ATBM + other vendor + kernel HCI).
  * wifi_hw.c forwards wifi_hw_device.ble_* here.
- * See docs/architecture/ble_unified_nimble_bluez.md.
  */
 #ifndef HARDWARE_WIFI_BLE_HW_H
 #define HARDWARE_WIFI_BLE_HW_H

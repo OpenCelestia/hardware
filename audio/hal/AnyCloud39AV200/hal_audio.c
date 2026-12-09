@@ -503,6 +503,17 @@ int hal_audio_on_input_stream_opened(void *hal_audio)
     return 1;
 }
 
+int hal_audio_input_start_capture(void *hal_audio)
+{
+    struct hal_audio_data *my_data = (struct hal_audio_data *)hal_audio;
+
+    /* AV200 starts capture inside input_open; shared audio_hw may still call
+     * this after codec open — treat as no-op success so other products are safe. */
+    if (!my_data)
+        return -1;
+    return 0;
+}
+
 int hal_audio_input_stop_capture(void *hal_audio)
 {
     struct hal_audio_data *my_data = (struct hal_audio_data *)hal_audio;

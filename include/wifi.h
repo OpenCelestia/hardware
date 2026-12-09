@@ -6,7 +6,7 @@
  *
  * WiFi module public interface.
  * - Provides Android-style HAL interface for WiFi hardware devices.
- * - Supports STA mode, AP mode, P2P, and BLE provisioning.
+ * - Supports STA mode, AP mode, P2P, and unified BLE HCI gate (ble_hw).
  */
 #ifndef HARDWARE_WIFI_H
 #define HARDWARE_WIFI_H
@@ -124,7 +124,8 @@ typedef struct wifi_hw_device {
     int (*p2p_is_group_owner)(struct wifi_hw_device *dev);
     int (*p2p_get_group_info)(struct wifi_hw_device *dev, wifi_p2p_group_info_t *info);
 
-    /* BLE provisioning (app pairing). Optional; NULL means not supported. */
+    /* Unified BLE HAL outlet (forwards to ble_hw). Framework net->ble uses this.
+     * App owns NimBLE/BlueZ/miio host after start. NULL = not supported. */
     int (*ble_start)(struct wifi_hw_device *dev);
     int (*ble_stop)(struct wifi_hw_device *dev);
     int (*ble_is_ready)(struct wifi_hw_device *dev);

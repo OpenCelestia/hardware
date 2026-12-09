@@ -1375,6 +1375,23 @@ static int adev_open_input_stream(struct audio_hw_device *dev,
         }
     }
 
+    /* Live defers start_capture until after AENC open (see HAL Step 8).
+     * CALL+vqe_defer still waits for AO open — do not start here. */
+    if (adev->mode != AUDIO_MODE_CALL) {
+        if (hal_audio_input_start_capture(adev->hal_audio) != 0) {
+            log_error("adev_open_input_stream: start_capture after codec open failed");
+            if ((in->format & AUDIO_FORMAT_MAIN_MASK) != AUDIO_FORMAT_PCM)
+                (void)hal_audio_codec_in_close(adev->hal_audio);
+            hal_audio_input_close(adev->hal_audio);
+            adev->in = NULL;
+            pthread_mutex_unlock(&in->lock);
+            pthread_mutex_destroy(&in->lock);
+            free(in);
+            *stream_in = NULL;
+            return HARDWARE_AUDIO_ERROR_OPERATION_FAILED;
+        }
+    }
+
 //if not set mode,set to normal and load config,if set different mode, will set it again in set_mode
     if(adev->mode == AUDIO_MODE_NONE)
         adev->mode = AUDIO_MODE_NORMAL;
@@ -1399,11 +1416,26 @@ void audio_hw_stream_in_ensure_capture_started(struct audio_stream_in *stream_in
     log_info("ensure_capture_started: thread_id=%lu status=%d",
              (unsigned long)in->thread_id, (int)in->status);
     if (in->thread_id == 0 && in->status == AUDIO_STATUS_ENABLED) {
-        if (pthread_create(&in->thread_id, NULL, audio_process_capture_thread_function, in) != 0) {
+        pthread_attr_t attr;
+        int created = 0;
+
+        /* Default AOS pthread stack is 4KB; capture+AENC feed overflows it. */
+        if (pthread_attr_init(&attr) == 0) {
+            if (pthread_attr_setstacksize(&attr, 64 * 1024) == 0 &&
+                pthread_create(&in->thread_id, &attr,
+                               audio_process_capture_thread_function, in) == 0)
+                created = 1;
+            pthread_attr_destroy(&attr);
+        }
+        if (!created &&
+            pthread_create(&in->thread_id, NULL,
+                           audio_process_capture_thread_function, in) == 0)
+            created = 1;
+        if (!created) {
             in->thread_id = 0;
             log_error("audio_hw_stream_in_ensure_capture_started: pthread_create failed");
         } else {
-            log_info("capture thread started (post effect init)");
+            log_info("capture thread started (post effect init, stack=64K)");
         }
     }
     pthread_mutex_unlock(&in->lock);

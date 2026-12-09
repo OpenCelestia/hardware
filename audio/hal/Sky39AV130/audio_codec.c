@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <pthread.h>
 
 #include "../../audio_hw.h"
 #include "audio.h"
@@ -30,6 +31,53 @@
 
 #include "log.h"
 #define LOG_TAG "HAL AUDIO"
+
+/* AencOpenEncodeLib uses a large log/format buffer; default AOS utask is 4KB
+ * and overflows (RHINO errno 1200) when open runs on thin stacks. */
+#define HAL_AENC_OPEN_STACK_SIZE  (64 * 1024)
+
+typedef struct {
+    const struct aenc_param *param;
+    int *handle_id;
+    int ret;
+} hal_aenc_open_job_t;
+
+static void *hal_aenc_open_worker(void *arg)
+{
+    hal_aenc_open_job_t *job = (hal_aenc_open_job_t *)arg;
+
+    job->ret = ak_aenc_open(job->param, job->handle_id);
+    return NULL;
+}
+
+static int hal_aenc_open_on_large_stack(const struct aenc_param *param, int *handle_id)
+{
+    pthread_attr_t attr;
+    pthread_t tid;
+    hal_aenc_open_job_t job = {
+        .param = param,
+        .handle_id = handle_id,
+        .ret = -1,
+    };
+    int err;
+
+    if (pthread_attr_init(&attr) != 0)
+        return ak_aenc_open(param, handle_id);
+
+    if (pthread_attr_setstacksize(&attr, HAL_AENC_OPEN_STACK_SIZE) != 0) {
+        pthread_attr_destroy(&attr);
+        return ak_aenc_open(param, handle_id);
+    }
+
+    err = pthread_create(&tid, &attr, hal_aenc_open_worker, &job);
+    pthread_attr_destroy(&attr);
+    if (err) {
+        log_warn("hal_aenc_open: large-stack worker create failed (%d); inline open", err);
+        return ak_aenc_open(param, handle_id);
+    }
+    (void)pthread_join(tid, NULL);
+    return job.ret;
+}
 
 static enum ak_audio_sample_rate codec_map_sample_rate(int rate_hz)
 {
@@ -173,8 +221,8 @@ int hal_audio_codec_in_open(void *hal_audio, struct stream_in *in_arg)
 
     log_info("hal_audio_codec_in_open: Opening AENC with type=%d (format=0x%x), sample_rate=%d",
              stAencParam.type, in->format, stAencParam.aenc_data_attr.sample_rate);
-    
-    if (ak_aenc_open(&stAencParam, &s32AencUserId) != 0) {
+
+    if (hal_aenc_open_on_large_stack(&stAencParam, &s32AencUserId) != 0) {
         log_error("ak_aenc_open failed: codec_type=%d, format=0x%x", stAencParam.type, in->format);
         my_data->in_codec_id = -1;  // Mark as not opened
         return AK_FAILED;
@@ -349,7 +397,8 @@ size_t hal_audio_in_codec_enable(void *hal_audio)
         return 0;
 
     my_data->encoding_flag = true;
-    ak_thread_create(&in_codec_thread, audio_codec_in_thread, my_data, ANYKA_THREAD_MIN_STACK_SIZE, 19);
+    ak_thread_create(&in_codec_thread, audio_codec_in_thread, my_data,
+                     ANYKA_THREAD_NORMAL_STACK_SIZE, 19);
     my_data->in_codec_thread_started = true;
     return 0;
 }

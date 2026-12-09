@@ -64,6 +64,13 @@ int hal_audio_input_open(void *hal_audio);
 int hal_audio_on_input_stream_opened(void *hal_audio);
 
 /**
+ * @brief Start AI capture if still pending after input/codec open.
+ * @param hal_audio HAL audio context pointer.
+ * @return 0 on success, negative error code on failure.
+ */
+int hal_audio_input_start_capture(void *hal_audio);
+
+/**
  * @brief Stop AI capture without closing the device (unblocks capture thread).
  * @param hal_audio HAL audio context pointer.
  * @return 0 on success, negative error code on failure.

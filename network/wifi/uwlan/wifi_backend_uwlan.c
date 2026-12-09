@@ -3,6 +3,7 @@
 
 #include <string.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
 
 #include "log.h"
 #include "net/net.h"
@@ -18,6 +19,11 @@ static void *s_uwlan;
 static int s_fd = -1;
 static int s_dhcp_started;
 static unsigned s_connect_backoff_ms;
+/* Require consecutive lost-assoc polls before kicking reconnect; a single
+ * WLAN_CMD_GET_STA_STATUS=0 flicker used to set link_request and tear the link. */
+static unsigned s_sta_lost_ticks;
+#define UWLAN_STA_LOST_DEBOUNCE  3
+#define UWLAN_ADDRESSED_POLL_MS  5000
 
 static int backend_uwlan_init(void);
 
@@ -30,16 +36,28 @@ static int uwlan_lwip_iface_up(void)
     return net_get_mac(UWLAN_LWIP_IFACE, mac, (int)sizeof(mac)) == 0 ? 1 : 0;
 }
 
+/* True only when driver reports associated AND SSID matches.
+ * GET_STA_INFO alone is insufficient: after CONNECTED_FAIL the cached
+ * join SSID can still match while WLAN_CMD_GET_STA_STATUS is 0. */
 static int uwlan_same_ssid_connected(const char *ssid)
 {
     wlan_info_t cur;
+    size_t want_len;
+    int status;
 
-    if (!s_uwlan || !ssid || !ssid[0])
+    if (!s_uwlan || s_fd < 0 || !ssid || !ssid[0])
         return 0;
+    status = ioctl(s_fd, WLAN_CMD_GET_STA_STATUS, NULL);
+    if (!status)
+        return 0;
+
     memset(&cur, 0, sizeof(cur));
     if (uwlan_get_sta_info(s_uwlan, &cur) != 0 || cur.ssid.len == 0)
         return 0;
-    if (strncmp((const char *)cur.ssid.val, ssid, cur.ssid.len) != 0)
+    want_len = strlen(ssid);
+    if (cur.ssid.len != want_len)
+        return 0;
+    if (memcmp(cur.ssid.val, ssid, want_len) != 0)
         return 0;
     return 1;
 }
@@ -47,6 +65,7 @@ static int uwlan_same_ssid_connected(const char *ssid)
 static void uwlan_maybe_start_dhcp(void)
 {
     char ip[32];
+    int ret;
 
     if (s_dhcp_started)
         return;
@@ -59,8 +78,11 @@ static void uwlan_maybe_start_dhcp(void)
         return;
     }
     s_dhcp_started = 1;
+    /* AOS system() runs shell cmds (dhclient/ifconfig), not POSIX fork/exec. */
     log_info("starting DHCP on %s", UWLAN_LWIP_IFACE);
-    SYSCALL("dhclient " UWLAN_LWIP_IFACE);
+    SYSCALL("ifconfig %s up", UWLAN_LWIP_IFACE);
+    ret = system("dhclient " UWLAN_LWIP_IFACE);
+    log_info("dhclient %s ret=%d", UWLAN_LWIP_IFACE, ret);
 }
 
 static int backend_uwlan_ensure(void)
@@ -91,6 +113,7 @@ static void backend_uwlan_deinit(void)
     s_fd = -1;
     s_dhcp_started = 0;
     s_connect_backoff_ms = 0;
+    s_sta_lost_ticks = 0;
 }
 
 static int uwlan_sta_connect(wifi_hw_runtime_t *rt)
@@ -105,8 +128,9 @@ static int uwlan_sta_connect(wifi_hw_runtime_t *rt)
         return HARDWARE_WIFI_ERROR_OPERATION_FAILED;
 
     if (uwlan_lwip_iface_up() && uwlan_same_ssid_connected(rt->sta_ssid)) {
-        log_info("already associated ssid=%s, skip uwlan_connect", rt->sta_ssid);
+        log_debug("already associated ssid=%s, skip uwlan_connect", rt->sta_ssid);
         rt->link_request = 0;
+        s_sta_lost_ticks = 0;
         if (rt->set_sta_status)
             rt->set_sta_status(rt, WIFI_STA_STAT_CONNECTED);
         uwlan_maybe_start_dhcp();
@@ -119,9 +143,18 @@ static int uwlan_sta_connect(wifi_hw_runtime_t *rt)
         ssid_len = WLAN_SSID_MAX_LENGTH;
     info.ssid.len = (unsigned char)ssid_len;
     memcpy(info.ssid.val, rt->sta_ssid, ssid_len);
-    info.security = WPA2_SECURITY | WPA_SECURITY;
+    /* Incomplete WPA|WPA2 without AES/TKIP caused atbm CONNECTED_FAIL.
+     * With PSK use mixed PSK; open AP leaves security 0 (SDK sample style). */
+    if (rt->sta_pwd[0])
+        info.security = SECURITY_WPA_WPA2_MIXED_PSK;
+    else
+        info.security = SECURITY_OPEN;
 
-    (void)uwlan_reconn_switch(s_uwlan, 1, 10);
+    s_dhcp_started = 0;
+    /* Keep SDK auto-reconnect OFF. With ON, CONNECTED_FAIL runs sleep(secs) on
+     * the uwlan msg thread then _wlan_mgnt_reconnect(), which disconnects a
+     * link that already came up via retry — WiFi flap → RTSP/nebula no play. */
+    (void)uwlan_reconn_switch(s_uwlan, 0, 0);
     err = uwlan_set_mode(s_uwlan, WLAN_STATION);
     if (err != 0) {
         log_error("uwlan_set_mode(STA) failed: %ld", err);
@@ -129,13 +162,16 @@ static int uwlan_sta_connect(wifi_hw_runtime_t *rt)
         return HARDWARE_WIFI_ERROR_OPERATION_FAILED;
     }
 
-    log_info("uwlan_connect ssid=%s", rt->sta_ssid);
+    log_info("uwlan_connect ssid=%s security=0x%x pwd=%s",
+             rt->sta_ssid, (unsigned)info.security,
+             rt->sta_pwd[0] ? "yes" : "no");
     err = uwlan_connect(s_uwlan, &info, rt->sta_pwd[0] ? rt->sta_pwd : NULL);
     if (err != 0) {
         log_error("uwlan_connect failed: %ld", err);
         if (rt->set_sta_status)
             rt->set_sta_status(rt, WIFI_STA_STAT_AP_NOT_FOUND);
         rt->link_request = 1;
+        s_dhcp_started = 0;
         return HARDWARE_WIFI_ERROR_OPERATION_FAILED;
     }
 
@@ -154,6 +190,17 @@ static int uwlan_sta_disconnect(wifi_hw_runtime_t *rt)
     if (rt && rt->set_sta_status)
         rt->set_sta_status(rt, WIFI_STA_STAT_IDLE);
     return HARDWARE_WIFI_OK;
+}
+
+static int uwlan_have_ipv4(char *ip)
+{
+    if (!uwlan_lwip_iface_up())
+        return 0;
+    if (net_get_ip(UWLAN_LWIP_IFACE, ip) != 0)
+        return 0;
+    if (ip[0] == '\0' || strcmp(ip, "0.0.0.0") == 0)
+        return 0;
+    return 1;
 }
 
 static int uwlan_service(wifi_hw_runtime_t *rt)
@@ -181,23 +228,65 @@ static int uwlan_service(wifi_hw_runtime_t *rt)
         if (st & WLAN_STATE_WRONG_PASSWORD) {
             if (rt->set_sta_status)
                 rt->set_sta_status(rt, WIFI_STA_STAT_PSK_FAIL);
+            s_dhcp_started = 0;
+            s_sta_lost_ticks = 0;
+            rt->link_request = 1;
             return 1000;
         }
     }
 
+    /* Stable path first: associated + IPv4 → do not poke reconnect. */
+    if (uwlan_have_ipv4(ip) &&
+        uwlan_same_ssid_connected(rt->sta_ssid)) {
+        s_sta_lost_ticks = 0;
+        if (rt->sta_status != WIFI_STA_STAT_ADDRESSED && rt->set_sta_status)
+            rt->set_sta_status(rt, WIFI_STA_STAT_ADDRESSED);
+        rt->link_request = 0;
+        uwlan_maybe_start_dhcp();
+        return UWLAN_ADDRESSED_POLL_MS;
+    }
+
+    /* Drop stale CONNECTED/ADDRESSED only after debounced lost association. */
+    if (s_fd >= 0 &&
+        (rt->sta_status == WIFI_STA_STAT_CONNECTED ||
+         rt->sta_status == WIFI_STA_STAT_ADDRESSED)) {
+        int status = ioctl(s_fd, WLAN_CMD_GET_STA_STATUS, NULL);
+
+        if (!status) {
+            s_sta_lost_ticks++;
+            if (s_sta_lost_ticks < UWLAN_STA_LOST_DEBOUNCE)
+                return 1000;
+            log_warn("STA assoc lost (debounced); request reconnect");
+            if (rt->set_sta_status)
+                rt->set_sta_status(rt, WIFI_STA_STAT_IDLE);
+            s_dhcp_started = 0;
+            s_sta_lost_ticks = 0;
+            rt->link_request = 1;
+            return (int)(s_connect_backoff_ms ? s_connect_backoff_ms
+                                              : UWLAN_CONNECT_RETRY_MS);
+        }
+        s_sta_lost_ticks = 0;
+    }
+
     if (uwlan_lwip_iface_up() &&
+        uwlan_same_ssid_connected(rt->sta_ssid) &&
         (rt->sta_status == WIFI_STA_STAT_CONNECTING ||
          rt->sta_status == WIFI_STA_STAT_CONNECTED)) {
+        s_sta_lost_ticks = 0;
+        if (rt->set_sta_status)
+            rt->set_sta_status(rt, WIFI_STA_STAT_CONNECTED);
         uwlan_maybe_start_dhcp();
     }
 
-    if (uwlan_lwip_iface_up()) {
-        if (net_get_ip(UWLAN_LWIP_IFACE, ip) == 0 && ip[0] != '\0' &&
-            strcmp(ip, "0.0.0.0") != 0) {
+    if (uwlan_have_ipv4(ip)) {
+        /* IP present but assoc check failed above: keep ADDRESSED only if
+         * driver still reports associated; otherwise wait for debounce. */
+        if (uwlan_same_ssid_connected(rt->sta_ssid)) {
+            s_sta_lost_ticks = 0;
             if (rt->sta_status != WIFI_STA_STAT_ADDRESSED && rt->set_sta_status)
                 rt->set_sta_status(rt, WIFI_STA_STAT_ADDRESSED);
             rt->link_request = 0;
-            return 2000;
+            return UWLAN_ADDRESSED_POLL_MS;
         }
     }
 

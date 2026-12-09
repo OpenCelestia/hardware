@@ -14,10 +14,10 @@
 #include <string.h>
 #include <errno.h>
 #include <stddef.h>
-#include <sys/stat.h>
 
 #include "gthread.h"
 #include "wifi_hw.h"
+#include "ble_hw.h"
 #include "net/net.h"
 #include "log.h"
 #include "hardware.h"
@@ -582,98 +582,23 @@ static int wifi_device_p2p_group_info(struct wifi_hw_device *dev, wifi_p2p_group
     return HARDWARE_WIFI_ERROR_NOT_SUPPORTED;
 }
 
-static int s_ble_started;
-
-static int wifi_path_exists(const char *path)
-{
-    struct stat st;
-
-    return (path && stat(path, &st) == 0) ? 1 : 0;
-}
-
-static int wifi_ko_loaded(const char *mod)
-{
-    FILE *fp;
-    char line[160];
-    size_t n;
-
-    if (!mod || !mod[0])
-        return 0;
-    n = strlen(mod);
-    fp = fopen("/proc/modules", "r");
-    if (!fp)
-        return 0;
-    while (fgets(line, sizeof(line), fp) != NULL) {
-        if (strncmp(line, mod, n) == 0 && (line[n] == ' ' || line[n] == '\t')) {
-            fclose(fp);
-            return 1;
-        }
-    }
-    fclose(fp);
-    return 0;
-}
-
-/* miio_client embeds NimBLE. A second nimble_linux resets HCI (reason=19). */
-static int wifi_ble_host_is_miio(void)
-{
-    return wifi_path_exists("/usr/sbin/miio_client") ? 1 : 0;
-}
-
+/* Unified BLE outlet: vendor details live in ble_hw.c (atbm_ble / legacy / hci). */
 static int wifi_device_ble_start(struct wifi_hw_device *dev)
 {
     (void)dev;
-
-    if (wifi_ble_host_is_miio()) {
-        if (s_ble_started && wifi_ko_loaded("atbm_ble"))
-            return HARDWARE_WIFI_OK;
-        if (!wifi_path_exists("/usr/modules/atbm_ble.ko")) {
-            log_error("atbm_ble.ko missing");
-            return HARDWARE_WIFI_ERROR_NOT_SUPPORTED;
-        }
-        if (!wifi_ko_loaded("atbm_ble")) {
-            SYSCALL("insmod /usr/modules/atbm_ble.ko");
-            if (!wifi_ko_loaded("atbm_ble")) {
-                log_error("insmod atbm_ble.ko failed");
-                return HARDWARE_WIFI_ERROR_OPERATION_FAILED;
-            }
-        }
-        SYSCALL("killall nimble_linux 2>/dev/null");
-        s_ble_started = 1;
-        log_info("BLE HCI ready (atbm_ble.ko, miio_client)");
-        return HARDWARE_WIFI_OK;
-    }
-
-    /* No miio_client: previous bring-up, including boards without BLE. */
-    if (s_ble_started)
-        return HARDWARE_WIFI_OK;
-    if (wifi_path_exists("/usr/modules/atbm_ble.ko"))
-        SYSCALL("insmod /usr/modules/atbm_ble.ko");
-    if (wifi_path_exists("/usr/sbin/nimble_linux"))
-        SYSCALL("/usr/sbin/nimble_linux &");
-    s_ble_started = 1;
-    log_info("BLE provisioning started");
-    return HARDWARE_WIFI_OK;
+    return ble_hw_start();
 }
 
 static int wifi_device_ble_stop(struct wifi_hw_device *dev)
 {
     (void)dev;
-
-    /* Vendor wifi_bt_driver_*.sh stop path: kill the NimBLE host, then
-     * unload the BLE ko. */
-    SYSCALL("killall nimble_linux 2>/dev/null");
-    if (wifi_path_exists("/usr/modules/atbm_ble.ko"))
-        SYSCALL("rmmod atbm_ble 2>/dev/null");
-    s_ble_started = 0;
-    return HARDWARE_WIFI_OK;
+    return ble_hw_stop();
 }
 
 static int wifi_device_ble_is_ready(struct wifi_hw_device *dev)
 {
     (void)dev;
-    if (wifi_ble_host_is_miio())
-        return wifi_ko_loaded("atbm_ble") ? 1 : 0;
-    return s_ble_started ? 1 : 0;
+    return ble_hw_is_ready();
 }
 
 static int wdev_close(struct hw_device_t *device)

@@ -951,6 +951,28 @@ int hal_audio_on_input_stream_opened(void *hal_audio)
     return 1;
 }
 
+int hal_audio_input_start_capture(void *hal_audio)
+{
+    struct hal_audio_data *my_data = (struct hal_audio_data *)hal_audio;
+    int ret = AK_SUCCESS;
+
+    if (!my_data)
+        return AK_FAILED;
+
+    hal_audio_ctrl_lock();
+    if (my_data->recording_flag) {
+        hal_audio_ctrl_unlock();
+        return AK_SUCCESS;
+    }
+    if (!my_data->start_capture_pending && my_data->ai_handle_id < 0) {
+        hal_audio_ctrl_unlock();
+        return AK_FAILED;
+    }
+    ret = hal_audio_start_capture_locked(my_data);
+    hal_audio_ctrl_unlock();
+    return ret;
+}
+
 int hal_audio_input_stop_capture(void *hal_audio)
 {
     struct hal_audio_data *my_data = (struct hal_audio_data *)hal_audio;

@@ -19,6 +19,16 @@ endif
 endif
 CONFIG_WIFI_TYPE ?= NO_WIFI
 
+# BLE stack/transport (docs/architecture/ble_unified_nimble_bluez.md).
+# Unset TRANSPORT → atbm_ble_legacy in ble_hw.c.
+CONFIG_BLE_STACK ?=
+CONFIG_BLE_TRANSPORT ?=
+ifeq ($(CONFIG_BLE_STACK),bluez)
+ifneq ($(filter $(CONFIG_BLE_TRANSPORT),atbm_ble atbm_ioctl),)
+$(error CONFIG_BLE_STACK=bluez is incompatible with CONFIG_BLE_TRANSPORT=$(CONFIG_BLE_TRANSPORT))
+endif
+endif
+
 WIFI_HAL_AIC_TYPES := aic8800 aic8800dl aic8800d40l
 WPA_DIR := $(MODULE_ROOT)/wpa
 
@@ -65,6 +75,7 @@ endif
 $(shell rm -rf $(WIFI_HAL_STALE_OBJS))
 
 SRCS := $(SRC_DIR)/wifi_hw.c \
+        $(SRC_DIR)/ble_hw.c \
         $(WIFI_HAL_BACKEND_SRCS) \
         $(WIFI_HAL_WPA_SRCS)
 
@@ -87,6 +98,25 @@ MODULE_INCLUDE += -I$(SYSTEM_CORE_INSTALL_DIR)/include
 MODULE_INCLUDE += $(WIFI_HAL_WPA_INCLUDES)
 
 CFLAGS := $(HARDWARE_CFLAGS) $(WIFI_HAL_BACKEND_CFLAGS)
+ifeq ($(CONFIG_BLE_STACK),nimble)
+CFLAGS += -DCONFIG_BLE_STACK_NIMBLE=1
+else ifeq ($(CONFIG_BLE_STACK),bluez)
+CFLAGS += -DCONFIG_BLE_STACK_BLUEZ=1
+else ifeq ($(CONFIG_BLE_STACK),none)
+CFLAGS += -DCONFIG_BLE_STACK_NONE=1
+endif
+ifeq ($(CONFIG_BLE_TRANSPORT),atbm_ble)
+CFLAGS += -DCONFIG_BLE_TRANSPORT_ATBM_BLE=1
+else ifeq ($(CONFIG_BLE_TRANSPORT),atbm_ioctl)
+# compat alias → atbm_ble
+CFLAGS += -DCONFIG_BLE_TRANSPORT_ATBM_BLE=1
+else ifeq ($(CONFIG_BLE_TRANSPORT),atbm_ble_legacy)
+CFLAGS += -DCONFIG_BLE_TRANSPORT_ATBM_BLE_LEGACY=1
+else ifeq ($(CONFIG_BLE_TRANSPORT),hci_kernel)
+CFLAGS += -DCONFIG_BLE_TRANSPORT_HCI_KERNEL=1
+else ifeq ($(CONFIG_BLE_TRANSPORT),none)
+CFLAGS += -DCONFIG_BLE_TRANSPORT_NONE=1
+endif
 ifeq ($(CONFIG_OS_NAME),aos)
 CFLAGS += $(WIFI_HAL_WPA_INCLUDES)
 endif

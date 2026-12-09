@@ -352,8 +352,12 @@ static void hal_ao_apply_playback_setup(struct hal_audio_data *my_data)
      * set_gain / set_volume / enable_* enter _SD_Filter_Control and SIGSEGV
      * (talk crash right after talk_send_data). Far-end loudness stays on
      * [def_far] from LoadConf before open.
+     *
+     * call_skip_vqe skips that LoadConf, so MUST apply gain/volume here or
+     * talk downlink stays silent (dac get gain: 0). When LoadConf ran
+     * (call_skip_vqe=0), defer_ctrl skips post-open Filter_Control writes.
      */
-    if (cfg->vqe_defer_ctrl) {
+    if (cfg->vqe_defer_ctrl && !cfg->call_skip_vqe) {
         log_info("AO: skip post-open gain/volume/enable (Echo thread running)");
         return;
     }
@@ -361,11 +365,16 @@ static void hal_ao_apply_playback_setup(struct hal_audio_data *my_data)
     ao_gain = cfg->ao_gain;
     if (ao_gain == 0)
         ao_gain = 6;
+    /* call_skip_vqe path: bump digital volume so talk is audible without [def_far]. */
+    if (cfg->call_skip_vqe && my_data->out_volume < 10)
+        my_data->out_volume = 10;
     if (ak_ao_set_gain(my_data->ao_handle_id, ao_gain))
         log_warn("ak_ao_set_gain failed");
     hal_ao_apply_default_aslc(my_data->ao_handle_id, my_data->out_volume);
     if (ak_ao_set_volume(my_data->ao_handle_id, my_data->out_volume))
         log_warn("ak_ao_set_volume failed");
+    log_info("AO: post-open gain=%d volume=%d dB (skip_vqe=%d)",
+             ao_gain, my_data->out_volume, cfg->call_skip_vqe);
 }
 
 /* Parse MPEG-4 AAC ADTS sample rate (Hz) at stream start; return -1 if invalid. */
@@ -555,7 +564,20 @@ static int hal_audio_ai_get_thread_start(struct hal_audio_data *my_data)
     my_data->ai_get_q_w = 0;
     my_data->ai_get_q_n = 0;
     my_data->ai_get_run = 1;
-    err = pthread_create(&my_data->ai_get_tid, NULL, hal_audio_ai_get_thread, my_data);
+    {
+        pthread_attr_t attr;
+        size_t stack_sz = 32 * 1024;
+
+        if (pthread_attr_init(&attr) == 0 &&
+            pthread_attr_setstacksize(&attr, stack_sz) == 0) {
+            err = pthread_create(&my_data->ai_get_tid, &attr,
+                                hal_audio_ai_get_thread, my_data);
+            pthread_attr_destroy(&attr);
+        } else {
+            err = pthread_create(&my_data->ai_get_tid, NULL,
+                                hal_audio_ai_get_thread, my_data);
+        }
+    }
     if (err) {
         my_data->ai_get_run = 0;
         log_error("ai_get_frame thread create failed: %d", err);
@@ -887,13 +909,16 @@ static int hal_audio_input_open_locked(struct hal_audio_data *my_data)
         log_info("[hal_audio_input_open] Step 7b: skip ASLC attr (live get_frame)");
 
     /*
-     * Step 8. Live starts capture and get_frame now.
-     * CALL leaves capture pending so output open can start it before ak_ao_open.
-     * Opening CALL input while AO is already playing cannot bind AEC: the match
-     * already ran (or would race FillDacLoopback). Caller must close AO first.
+     * Step 8. Defer start_capture for:
+     * - CALL (+vqe_defer): AO open starts capture before ak_ao_open for AEC match.
+     *   Still defer when call_skip_vqe=1 (LoadConf skipped above). Starting
+     *   capture here left AoGetAiUserIdAboutAec with "no matching AI" and
+     *   silent talk downlink/uplink on mira AV130.
+     * - Live: adev_open_input_stream starts capture AFTER ak_aenc_open so
+     *   AencOpenEncodeLib does not race AiCapturePcmThread's 4KB utask.
+     * Opening CALL input while AO is already playing cannot bind AEC.
      */
-    if (cfg_open->vqe_defer_ctrl && adev->mode == AUDIO_MODE_CALL &&
-        !cfg_open->call_skip_vqe) {
+    if (cfg_open->vqe_defer_ctrl && adev->mode == AUDIO_MODE_CALL) {
         if (my_data->playing_flag) {
             log_error("[hal_audio_input_open] CALL while AO is already open; close AO first");
             ak_ai_close(my_data->ai_handle_id);
@@ -901,7 +926,16 @@ static int hal_audio_input_open_locked(struct hal_audio_data *my_data)
             return AK_FAILED;
         }
         my_data->start_capture_pending = true;
-        log_info("[hal_audio_input_open] Step 8: defer start_capture until before ak_ao_open");
+        log_info("[hal_audio_input_open] Step 8: defer start_capture until before ak_ao_open (skip_vqe=%d)",
+                 cfg_open->call_skip_vqe);
+        log_info("audio input opened (capture pending): dev_id=%d, ai_handle=%d, rate=%d",
+                 my_data->in_device_id, my_data->ai_handle_id, in->sample_rate);
+        return AK_SUCCESS;
+    }
+
+    if (hal_audio_live_listen(adev->mode)) {
+        my_data->start_capture_pending = true;
+        log_info("[hal_audio_input_open] Step 8: defer start_capture until after AENC open");
         log_info("audio input opened (capture pending): dev_id=%d, ai_handle=%d, rate=%d",
                  my_data->in_device_id, my_data->ai_handle_id, in->sample_rate);
         return AK_SUCCESS;
@@ -956,6 +990,28 @@ int hal_audio_on_input_stream_opened(void *hal_audio)
         return 0;
 
     return 1;
+}
+
+int hal_audio_input_start_capture(void *hal_audio)
+{
+    struct hal_audio_data *my_data = (struct hal_audio_data *)hal_audio;
+    int ret = AK_SUCCESS;
+
+    if (!my_data)
+        return AK_FAILED;
+
+    hal_audio_ctrl_lock();
+    if (my_data->recording_flag) {
+        hal_audio_ctrl_unlock();
+        return AK_SUCCESS;
+    }
+    if (!my_data->start_capture_pending && my_data->ai_handle_id < 0) {
+        hal_audio_ctrl_unlock();
+        return AK_FAILED;
+    }
+    ret = hal_audio_start_capture_locked(my_data);
+    hal_audio_ctrl_unlock();
+    return ret;
 }
 
 int hal_audio_input_stop_capture(void *hal_audio)
@@ -1108,8 +1164,15 @@ static int hal_audio_output_open_locked(struct hal_audio_data *my_data)
      * ak_ao_open starts Echo / AoPlayPcmThread. LoadConf after that is
      * Filter_Control vs GetDacStream. Load the far-end section on the
      * device before open (talk: [def_far]).
+     *
+     * call_skip_vqe: do NOT LoadConf [def_far]. That path enables AO AEC/ASLC
+     * graphs and spawns LoopbackThread / utask with a 4KB user stack; VQE
+     * init (VqeSetAoAllConfig) then overflows and panics the board.
      */
-    if (ak_ao_load_dev_conf(my_data->out_device_id, cfg->loadconf_file_path,
+    if (cfg->call_skip_vqe && adev->mode == AUDIO_MODE_CALL) {
+        my_data->out_mode = adev->mode;
+        log_info("AO: skip LoadConf (call_skip_vqe, mode=%d)", (int)adev->mode);
+    } else if (ak_ao_load_dev_conf(my_data->out_device_id, cfg->loadconf_file_path,
                             cfg->loadconf_out_normal_section)) {
         log_warn("ak_ao_load_dev_conf failed section=%s; continuing",
                  cfg->loadconf_out_normal_section);
@@ -1136,6 +1199,10 @@ static int hal_audio_output_open_locked(struct hal_audio_data *my_data)
      * ak_ai_start_capture) must finish before ak_ao_open, or
      * AoGetAiUserIdAboutAec logs "There is no matching AI".
      * get_frame stays down until this open returns.
+     *
+     * Do NOT pause a warm live AI here: call_skip_vqe AI was opened without
+     * CALL LoadConf, so stop/restart capture still yields "no matching AI"
+     * and the pause races AENC / capture threads (talk appears frozen).
      */
     talk_bind = my_data->start_capture_pending;
 
@@ -1162,6 +1229,10 @@ static int hal_audio_output_open_locked(struct hal_audio_data *my_data)
     }
 
     my_data->aac_adts_rate_synced = false;
+    /* call_skip_vqe skips [def_far] vol_dB=10; use a louder digital default. */
+    if (cfg->call_skip_vqe && adev->mode == AUDIO_MODE_CALL &&
+        my_data->out_volume_req <= 3)
+        my_data->out_volume_req = 10;
     my_data->out_volume = cfg->vqe_defer_ctrl ? my_data->out_volume_req : 3;
     my_data->out_gain = cfg->ao_gain;
     /* Echo / FillDacLoopback start in ak_ao_open. Mark playing first so

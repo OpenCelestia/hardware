@@ -19,7 +19,7 @@ endif
 endif
 CONFIG_WIFI_TYPE ?= NO_WIFI
 
-# BLE stack/transport (docs/architecture/ble_unified_nimble_bluez.md).
+# BLE stack/transport.
 # Unset TRANSPORT → atbm_ble_legacy in ble_hw.c.
 CONFIG_BLE_STACK ?=
 CONFIG_BLE_TRANSPORT ?=
